@@ -1,7 +1,11 @@
 """T9: idempotent load into PostgreSQL."""
 from __future__ import annotations
 
-import psycopg  # noqa: F401
+import datetime as dt
+from decimal import Decimal
+
+import pandas as pd
+import psycopg
 
 DDL = """
 CREATE SCHEMA IF NOT EXISTS shipfast;
@@ -22,6 +26,40 @@ CREATE TABLE IF NOT EXISTS shipfast.shipments (
 """
 
 
+COLUMNS = ["shipment_id", "customer_phone", "carrier_code", "origin_city", "dest_city", "created_at",
+           "promised_date", "weight_kg", "cost", "currency", "status", "updated_at"]
+
+# New id -> insert. Existing id -> update only if the incoming row is newer.
+UPSERT = f"""
+INSERT INTO shipfast.shipments ({", ".join(COLUMNS)})
+VALUES ({", ".join(["%s"] * len(COLUMNS))})
+ON CONFLICT (shipment_id) DO UPDATE SET
+    {", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS if c != "shipment_id")}
+WHERE shipfast.shipments.updated_at < EXCLUDED.updated_at
+"""
+
+
+def _db_value(v):
+    """pandas values -> plain Python values psycopg understands (NaN/NaT -> NULL)."""
+    if v is None:
+        return None
+    if isinstance(v, pd.Timestamp):
+        return None if pd.isna(v) else v.to_pydatetime()
+    if isinstance(v, (str, bool, Decimal, dt.date, dt.datetime)):
+        return v
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return v.item() if hasattr(v, "item") else v
+
+
 def load_shipments(clean, dsn: str) -> None:
     """T9. Create the table if needed and upsert `clean` (re-running must not duplicate; older data never wins)."""
-    raise NotImplementedError
+    rows = [tuple(_db_value(r[c]) for c in COLUMNS) for r in clean[COLUMNS].to_dict("records")]
+    with psycopg.connect(dsn) as conn:          # commits on success, rolls back on error
+        conn.execute(DDL)
+        with conn.cursor() as cur:
+            if rows:
+                cur.executemany(UPSERT, rows)
